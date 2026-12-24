@@ -20,7 +20,7 @@ class FakeVAE(torch.nn.Module):
 
     def __init__(self):
         super().__init__()
-        self.weight = torch.nn.Parameter(torch.zeros(1, device="cuda"))
+        self.dtype = torch.float32
 
     def encoder(self, frame, memory):
         seen = memory.setdefault("frames", [])
@@ -62,8 +62,23 @@ def test_every_frame_comes_out_in_its_place(window, overlap, windows):
             assert (reference * 255 - index).abs().max() < 0.01
             count += 1
         assert count == total == pipeline.finished
+        most = layout(36, 60, window=window, overlap=overlap, windows=windows, tile=40,
+                      tile_overlap=1, total=total)[1]
+        assert len(pipeline.host) <= most * len(pipeline.tiles)
         assert max(len(pipeline.input), 4 * len(pipeline.output)) <= 4 * (windows * window + 5) + 1
         assert all(0 <= x for x in reports)
+
+
+@torch.inference_mode()
+def test_new_memory_may_hold_anything(monkeypatch):
+    empty = torch.empty
+    monkeypatch.setattr(torch, "empty", lambda *size, **options: empty(*size, **options).fill_(
+        torch.nan))
+    pipeline = Pipeline(FakeVAE(), fake_dit, 36, 60, window=5, overlap=2, windows=1, tile=40,
+                        tile_overlap=1, seed=0, device="cuda")
+    frames = [np.full((18, 30, 3), 9, np.uint8)] * 30
+    for _, frame, _ in pipeline.run(frames):
+        assert (frame * 255 - 9).abs().max() < 0.07
 
 
 def test_noise_belongs_to_the_latent():
@@ -92,6 +107,6 @@ def test_tiles_cover_the_picture():
 
 def test_layout_frames():
     shape = dict(window=21, overlap=3, windows=3, tile=112**2, tile_overlap=8)
-    assert layout(1080, 1920, **shape)[1] == 225
+    assert layout(1080, 1920, **shape)[1] == 232
     assert layout(1080, 1920, **shape, total=33)[1] == 37
     assert SCALING_FACTOR == 0.9152

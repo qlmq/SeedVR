@@ -19,6 +19,8 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from ..kernels.activate import activate_and_append
+
 CHANNELS = (128, 256, 512, 512)
 LATENT_CHANNELS = 16
 SCALE = 8  # pixels per latent, each way
@@ -63,12 +65,21 @@ class CausalConv(nn.Module):
         super()._load_from_state_dict(state, prefix, *args)
 
     def convolve(self, frames):
-        return F.conv2d(torch.cat(frames, 1), self.weight, self.bias, self.stride, self.padding)
+        """``frames``: the three of them, one after the other in the channels."""
+        return F.conv2d(frames, self.weight, self.bias, self.stride, self.padding)
 
     def forward(self, x, memory):
         before, last = memory.get(self, (x, x))
         memory[self] = (last, x)
-        return self.convolve((before, last, x))
+        return self.convolve(torch.cat((before, last, x), 1))
+
+    def activated(self, x, memory):
+        """``forward`` of silu(x), which takes the place of x."""
+        if self not in memory:
+            return self(F.silu(x, inplace=True), memory)
+        before, last = memory[self]
+        memory[self] = (last, x)
+        return self.convolve(activate_and_append(x, before, last))
 
 
 class Resnet(nn.Module):
@@ -79,14 +90,14 @@ class Resnet(nn.Module):
         self.conv_shortcut = Conv(inputs, outputs, 1) if inputs != outputs else None
 
     def forward(self, x, memory):
-        y = self.conv1(_activate(self.norm1, x), memory)
-        y = self.conv2(_activate(self.norm2, y), memory)
+        y = self.conv1.activated(_normalize(self.norm1, x), memory)
+        y = self.conv2.activated(_normalize(self.norm2, y), memory)
         return y.add_(x if self.conv_shortcut is None else self.conv_shortcut(x))
 
 
-def _activate(norm, x):
-    # group_norm returns planes; the convolutions are 25% faster with channels last.
-    return F.silu(norm(x).to(memory_format=torch.channels_last), inplace=True)
+def _normalize(norm, x):
+    # The convolutions are 25% faster with channels last.
+    return norm(x).to(memory_format=torch.channels_last)
 
 
 class Attention(nn.Module):
@@ -138,7 +149,7 @@ class Downsample(nn.Module):
         x = F.pad(x, (0, 1, 0, 1))
         frames = memory.get(self, (x, x)) + (x,)
         memory[self] = frames if len(frames) < 3 else (x,)
-        return None if len(frames) < 3 else self.conv.convolve(frames)
+        return None if len(frames) < 3 else self.conv.convolve(torch.cat(frames, 1))
 
 
 class Upsample(nn.Module):
@@ -201,8 +212,8 @@ class Encoder(nn.Module):
                 x = downsample(x, memory)
                 if x is None:
                     return None
-        x = _activate(self.conv_norm_out, self.mid_block(x, memory))
-        return self.conv_out(x, memory)
+        x = _normalize(self.conv_norm_out, self.mid_block(x, memory))
+        return self.conv_out.activated(x, memory)
 
 
 class Decoder(nn.Module):
@@ -229,7 +240,7 @@ class Decoder(nn.Module):
         block = self.up_blocks[index]
         x = block(x, memory)
         if index == len(self.up_blocks) - 1:
-            yield self.conv_out(_activate(self.conv_norm_out, x), memory)
+            yield self.conv_out.activated(_normalize(self.conv_norm_out, x), memory)
             return
         for frame in block.upsamplers[0](x, memory):
             yield from self._from(index + 1, frame, memory)
@@ -239,3 +250,7 @@ class VAE(nn.Module):
     def __init__(self):
         super().__init__()
         self.encoder, self.decoder = Encoder(), Decoder()
+
+    @property
+    def dtype(self):
+        return self.decoder.conv_in.bias.dtype

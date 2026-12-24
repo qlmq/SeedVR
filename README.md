@@ -24,8 +24,10 @@ citation are in the [original README](docs/README_ORIGINAL.md).
 This fork uses the same models, and replaces the inference code (`inference.py` and
 `seedvr_infer/`; the original's code is unchanged beside it):
 
-- **4K on 16 GB:** the 3B and the 7B model run up to 3840x2160 with 10–12 GB of GPU memory,
+- **4K on 16 GB:** the 3B and the 7B model run up to 3840x2160 with 8–12 GB of GPU memory,
   on Windows and Linux, without flash-attn or apex.
+- **INT8:** kernels for the convolutions and the linear layers, more than twice as fast, whose
+  output is hard to tell from the FP16 one.
 - **Videos of any length:** they are read, restored and written in overlapping parts, whose
   joins are faded, so memory use does not grow with the length of the video.
 - **The input's colors:** optional color correction, the input's color matrix and range are
@@ -34,8 +36,15 @@ This fork uses the same models, and replaces the inference code (`inference.py` 
 - **Encoding:** H.264, HEVC, AV1 and lossless FFV1, on the CPU or with NVENC, in 8 or 10 bits.
 - **For front ends:** machine-readable progress, and canceling through stdin.
 
-It is slow: on an RTX 4070 Ti Super, the 3B model makes about 0.67 frames a second at 1080p
-and 0.16 at 4K, the 7B model about 0.62 and 0.15.
+Frames a second of a long video on an RTX 4070 Ti Super:
+
+| | 3B, 1080p | 3B, 4K | 7B, 1080p | 7B, 4K |
+| --- | --- | --- | --- | --- |
+| `--vae-dtype fp16` | 0.61 | 0.15 | 0.57 | 0.14 |
+| `--vae-dtype int8 --dit-linear int8` | 1.6 | 0.39 | 1.5 | 0.37 |
+
+The INT8 numbers were measured over 366 frames, encoding included; the others are estimates
+from the time each stage takes.
 
 ## Requirements
 
@@ -44,12 +53,14 @@ and 0.16 at 4K, the 7B model about 0.62 and 0.15.
 
   | Model, output | RAM | Virtual memory |
   | --- | --- | --- |
-  | 3B, 1080p | 13 GiB | 27 GiB |
-  | 3B, 4K | 22 GiB | 39 GiB |
-  | 7B, 1080p | 23 GiB | 37 GiB |
-  | 7B, 4K | 32 GiB | 49 GiB |
+  | 3B, 1080p | 14 GiB | 29 GiB |
+  | 3B, 4K | 24 GiB | 41 GiB |
+  | 7B, 1080p | 24 GiB | 39 GiB |
+  | 7B, 4K | 34 GiB | 51 GiB |
 
-  `--windows 1` takes about 7 GiB less at 4K.
+  These are with NVENC; `libsvtav1` takes about 5 GiB more at 4K. `--windows 1` takes about
+  7 GiB less at 4K; `--dit-linear int8` about 3 GiB less for the 3B model and 8 GiB less for
+  the 7B model.
 - [uv](https://docs.astral.sh/uv/getting-started/installation/) and Python 3.11–3.13
 
 ## Quick start
@@ -73,7 +84,7 @@ and 0.16 at 4K, the 7B model about 0.62 and 0.15.
 3. Upscale a video to 4K:
 
    ```bash
-   uv run python inference.py --input input.mp4 --height 2160 --color-fix wavelet --vae-dtype fp16 --output output_4k.mp4
+   uv run python inference.py --input input.mp4 --height 2160 --color-fix wavelet --vae-dtype int8 --dit-linear int8 --output output_4k.mp4
    ```
 
 The output has no audio, and existing files are not overwritten.
@@ -91,13 +102,19 @@ The output has no audio, and existing files are not overwritten.
   makes colors a little stronger. The default, `none`, leaves them so.
 - `--vae-dtype fp16` computes the encoder and the decoder in FP16 instead of BF16, as quickly.
   Its frames have finer steps than BF16's, which are coarser than those of 10-bit video.
+- `--vae-dtype int8` computes the convolutions of the encoder and the decoder in INT8 and the
+  rest in FP16: 2.6 times as fast, with a third less GPU memory. `--dit-linear int8` does the
+  same for the linear layers of the transformer: 2.5 times as fast, with half the RAM for its
+  weights. With both, the PSNR between the output and the FP16 one is 47 dB (40 dB in the
+  worst frame of seven clips), and the output is as close to the ground truth. The first run
+  takes about half a minute longer, to compile the kernels.
 - `--seed` changes the noise, and with it the details.
 - `--window 21` and `--overlap 3`: how many latents (of 4 frames) the transformer restores
   together, and how many of them two windows share.
 - `--windows 3`: how many windows go through the encoder and the decoder in one go.
 - `--vae-tile 896` and `--vae-tile-overlap 64`: the size and overlap of the tiles of the
   encoder and the decoder, in pixels. The decoder takes about 14.5 GiB of GPU memory per
-  million pixels of a tile.
+  million pixels of a tile, or 9.4 with `--vae-dtype int8`.
 - `--frames 33` limits the run to a short preview, `--device cuda:1` selects another GPU.
 
 ### Output format
@@ -134,8 +151,9 @@ Input may also be a folder of numbered images; use `--fps` to set its playback r
 
 ## Tests
 
-`uv run pytest tests/test_pipeline.py` needs a GPU for a moment; `tests/test_original.py`
-compares the networks with the original code, and needs the weights of both models too.
+`uv run pytest tests/test_pipeline.py tests/test_kernels.py` needs a GPU for a moment;
+`tests/test_original.py` compares the networks with the original code, and needs the weights of
+both models too.
 
 ## License and citation
 

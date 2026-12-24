@@ -86,6 +86,22 @@ def test_vae():
     print("decoder", psnr(torch.stack(result, 2), frames))
     assert psnr(torch.stack(result, 2), frames) > 80
 
+    from seedvr_infer.models.vae_int8 import Int8VAE
+
+    vae = Int8VAE(load_vae(CKPTS / VAE_FILE, CUDA, torch.float16))
+
+    def ready(x):
+        return x.half().contiguous(memory_format=torch.channels_last)
+
+    memory = {}
+    latents = [vae.encoder(ready(frame), memory) for frame in video.unbind(2)]
+    moments = torch.stack([x for x in latents if x is not None], 2)
+    memory = {}
+    result = [y for z in expected.mean.unbind(2) for y in vae.decoder(ready(z), memory)]
+    print("INT8", psnr(moments[:, :16], expected.mean), psnr(torch.stack(result, 2), frames))
+    assert psnr(moments[:, :16], expected.mean) > 50
+    assert psnr(torch.stack(result, 2), frames) > 46
+
 
 def test_windows():
     from models.dit_v2.window import get_window_op
@@ -161,13 +177,23 @@ def test_dit(name):
     torch.cuda.empty_cache()
 
     full = CONFIGS[name]
-    weights = BlockWeights(CKPTS / DIT_FILES[name], full.blocks, CUDA)
-    weights.host = [weights.host[i] for i in keep]
-    weights.layouts = [weights.layouts[i] for i in keep]
-    weights.count = len(keep)
     small = type(full)(full.dim, len(keep), 2 if name == "3b" else len(keep), full.second)
-    result = DiT(small, weights, text)(x.permute(3, 0, 1, 2))
+
+    def here(network, **options):
+        weights = BlockWeights(CKPTS / DIT_FILES[name], full.blocks, CUDA, **options)
+        weights.host = [weights.host[i] for i in keep]
+        weights.layouts = [weights.layouts[i] for i in keep]
+        weights.count = len(keep)
+        return network(small, weights, text)(x.permute(3, 0, 1, 2))
+
+    result = here(DiT)
     # As far from FP32 as the original in BF16, no further.
     error, usual = psnr(result, exact), psnr(rounded, exact)
     print(name, "here", error, "original", usual, "between", psnr(result, rounded))
     assert error > usual - 0.5
+
+    from seedvr_infer.models.dit_int8 import Int8DiT
+
+    error = psnr(here(Int8DiT, int8=True), exact)
+    print(name, "INT8", error)
+    assert error > 50

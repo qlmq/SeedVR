@@ -69,9 +69,15 @@ def parse_args(argv=None):
     parser.add_argument("--color-fix", choices=COLOR_FIXES, default="none",
                         help="Take the colors from the input: wavelet its coarse colors, lab "
                         "its distribution of colors as well (default: none).")
-    parser.add_argument("--vae-dtype", choices=("bf16", "fp16"), default="bf16",
+    parser.add_argument("--vae-dtype", choices=("bf16", "fp16", "int8"), default="bf16",
                         help="Precision of the encoder and the decoder. fp16 is finer and as "
-                        "quick (default: bf16, like the original).")
+                        "quick; int8 (the convolutions; the rest is fp16) is more than twice as "
+                        "fast and changes the output a little (default: bf16, like the "
+                        "original).")
+    parser.add_argument("--dit-linear", choices=("bf16", "int8"), default="bf16",
+                        help="Precision of the transformer's linear layers. int8 is more than "
+                        "twice as fast, halves the weights in CPU memory and changes the output "
+                        "a little (default: bf16).")
     parser.add_argument("--vae-tile", type=int, default=896, metavar="PIXELS",
                         help="The encoder and the decoder work on tiles of up to this size "
                         "squared, in any shape. Larger ones overlap less and take more GPU "
@@ -200,9 +206,11 @@ def main(args):
     tiles, round_frames = layout(height, width, **shape, total=total if exact else None)
     tile_height, tile_width = 8 * tiles[0].height, 8 * tiles[0].width
     print_line(f"VAE tiles: {len(tiles)} of {tile_width}x{tile_height}")
+    int8 = args.dit_linear == "int8"
     check_memory(
-        gpu=gpu_bytes(args.model, tile_height * tile_width, args.window * height * width / 256),
-        weights=int(1.1 * dit_file.stat().st_size),
+        gpu=gpu_bytes(args.model, tile_height * tile_width, args.window * height * width / 256,
+                      int8_vae=args.vae_dtype == "int8", int8_linear=int8),
+        weights=int((0.55 if int8 else 1.1) * dit_file.stat().st_size),
         frames=round_frames * len(tiles) * tile_height * tile_width * 6,  # RGB, 16 bits each
         nvenc=nvenc_bytes(height, width) if encoder.spec.family == "nvenc" else 0,
         encoder=encoder.cpu_memory(height, width),
@@ -216,9 +224,15 @@ def main(args):
         with torch.inference_mode(), torch.cuda.device(device):
             config = CONFIGS[args.model.split("-")[0]]
             text = torch.load(ROOT / "pos_emb.pt", weights_only=True)
-            dit = DiT(config, BlockWeights(dit_file, config.blocks, device), text)
+            if int8:
+                from seedvr_infer.models.dit_int8 import Int8DiT
+            weights = BlockWeights(dit_file, config.blocks, device, int8=int8)
+            dit = (Int8DiT if int8 else DiT)(config, weights, text)
             vae = load_vae(vae_file, device,
-                           torch.float16 if args.vae_dtype == "fp16" else torch.bfloat16)
+                           torch.bfloat16 if args.vae_dtype == "bf16" else torch.float16)
+            if args.vae_dtype == "int8":
+                from seedvr_infer.models.vae_int8 import Int8VAE
+                vae = Int8VAE(vae)
             progress = Progress(args.progress_json, count, args.frames)
             torch.cuda.reset_peak_memory_stats(device)
             start = time.perf_counter()
