@@ -69,15 +69,18 @@ def parse_args(argv=None):
     parser.add_argument("--color-fix", choices=COLOR_FIXES, default="none",
                         help="Take the colors from the input: wavelet its coarse colors, lab "
                         "its distribution of colors as well (default: none).")
-    parser.add_argument("--vae-dtype", choices=("bf16", "fp16", "int8"), default="bf16",
-                        help="Precision of the encoder and the decoder. fp16 is finer and as "
-                        "quick; int8 (the convolutions; the rest is fp16) is more than twice as "
-                        "fast and changes the output a little (default: bf16, like the "
-                        "original).")
-    parser.add_argument("--dit-linear", choices=("bf16", "int8"), default="bf16",
-                        help="Precision of the transformer's linear layers. int8 is more than "
-                        "twice as fast, halves the weights in CPU memory and changes the output "
-                        "a little (default: bf16).")
+    parser.add_argument("--vae-dtype", choices=("bf16", "fp16", "fp16-fast", "int8"),
+                        default="bf16",
+                        help="Precision of the encoder and the decoder. fp16 is finer than bf16 "
+                        "and as quick; fp16-fast is as fine, with kernels of its own that are "
+                        "more than twice as fast; int8 (the convolutions; the rest is fp16) is "
+                        "over four times as fast and changes the output a little (default: bf16, "
+                        "like the original).")
+    parser.add_argument("--dit-linear", choices=("bf16", "fp16", "int8"), default="bf16",
+                        help="Precision of the transformer's linear layers. fp16 is finer than "
+                        "bf16 and 1.5 times as fast; int8 is three times as fast, halves the "
+                        "weights in CPU memory and changes the output a little (default: bf16, "
+                        "like the original).")
     parser.add_argument("--vae-tile", type=int, default=896, metavar="PIXELS",
                         help="The encoder and the decoder work on tiles of up to this size "
                         "squared, in any shape. Larger ones overlap less and take more GPU "
@@ -166,7 +169,7 @@ def main(args):
     from seedvr_infer.media import FrameCount, prefetch, probe_input, read_frames
     from seedvr_infer.memory import GIB, check_memory, gpu_bytes, nvenc_bytes
     from seedvr_infer.models.dit import CONFIGS, DiT
-    from seedvr_infer.pipeline import Pipeline, layout
+    from seedvr_infer.pipeline import Pipeline, costs, layout
     from seedvr_infer.weights import DIT_FILES, VAE_FILE, BlockWeights, Checkpoint, load_vae
     from seedvr_infer.writer import VideoWriter
 
@@ -206,12 +209,15 @@ def main(args):
     tiles, round_frames = layout(height, width, **shape, total=total if exact else None)
     tile_height, tile_width = 8 * tiles[0].height, 8 * tiles[0].width
     print_line(f"VAE tiles: {len(tiles)} of {tile_width}x{tile_height}")
-    int8 = args.dit_linear == "int8"
+    dit_dtype = {"bf16": torch.bfloat16, "fp16": torch.float16, "int8": torch.int8}[args.dit_linear]
     check_memory(
-        gpu=gpu_bytes(args.model, tile_height * tile_width, args.window * height * width / 256,
-                      int8_vae=args.vae_dtype == "int8", int8_linear=int8),
-        weights=int((0.55 if int8 else 1.1) * dit_file.stat().st_size),
-        frames=round_frames * len(tiles) * tile_height * tile_width * 6,  # RGB, 16 bits each
+        gpu=gpu_bytes(args.model, tile_height * tile_width, height * width, args.window,
+                      args.vae_dtype, args.dit_linear),
+        weights=int((0.55 if dit_dtype == torch.int8 else 1.1) * dit_file.stat().st_size),
+        # RGB, 16 bits each, of all tiles but the last
+        frames=round_frames * (len(tiles) - 1) * tile_height * tile_width * 6,
+        # The input's and the restored ones: 16 channels of 8x8 pixels in FP32
+        latents=(round_frames // 2 + args.window) * height * width,
         nvenc=nvenc_bytes(height, width) if encoder.spec.family == "nvenc" else 0,
         encoder=encoder.cpu_memory(height, width),
         device=device,
@@ -224,15 +230,17 @@ def main(args):
         with torch.inference_mode(), torch.cuda.device(device):
             config = CONFIGS[args.model.split("-")[0]]
             text = torch.load(ROOT / "pos_emb.pt", weights_only=True)
-            if int8:
-                from seedvr_infer.models.dit_int8 import Int8DiT
-            weights = BlockWeights(dit_file, config.blocks, device, int8=int8)
-            dit = (Int8DiT if int8 else DiT)(config, weights, text)
+            weights = BlockWeights(dit_file, config.blocks, device, dit_dtype)
+            if dit_dtype == torch.bfloat16:
+                dit = DiT(config, weights, text)
+            else:
+                from seedvr_infer.models.dit_fused import FusedDiT
+                dit = FusedDiT(config, weights, text)
             vae = load_vae(vae_file, device,
                            torch.bfloat16 if args.vae_dtype == "bf16" else torch.float16)
-            if args.vae_dtype == "int8":
-                from seedvr_infer.models.vae_int8 import Int8VAE
-                vae = Int8VAE(vae)
+            if args.vae_dtype in ("fp16-fast", "int8"):
+                from seedvr_infer.models.vae_fused import FusedVAE
+                vae = FusedVAE(vae, int8=args.vae_dtype == "int8")
             progress = Progress(args.progress_json, count, args.frames)
             torch.cuda.reset_peak_memory_stats(device)
             start = time.perf_counter()
@@ -241,6 +249,7 @@ def main(args):
                 emit_progress(args.progress_json, "temporary", path=str(writer.temporary))
                 pipeline = Pipeline(
                     vae, dit, height, width, **shape, seed=args.seed, device=device,
+                    costs=costs(args.vae_dtype, args.dit_linear, args.model),
                     on_progress=lambda done: progress(pipeline.finished + done))
                 for _, frame, reference in pipeline.run(frames):
                     frame = color_fix(args.color_fix, frame, reference)

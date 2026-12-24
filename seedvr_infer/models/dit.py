@@ -113,6 +113,16 @@ def rms_norm(x, weight=None):
     return F.rms_norm(x, (x.shape[-1],), weight, _EPS)
 
 
+def _in_place(x, dtype):
+    """The tokens x in another type of the same size, in the same memory."""
+    if x.dtype == dtype:
+        return x
+    result = x.view(dtype)
+    for part, before in zip(result.split(_BATCH_TOKENS), x.split(_BATCH_TOKENS)):
+        part.copy_(before.to(dtype))
+    return result
+
+
 class WindowPlan:
     """The batches of equally large windows of both kinds of block: (the tokens' indices
     [windows, tokens], the rotations of their positions)."""
@@ -141,6 +151,8 @@ class WindowPlan:
 class DiT:
     """The network over ``weights`` (see weights.BlockWeights) with the prompt's
     embedding ``text`` [tokens, 5120]."""
+
+    VIDEO = TEXT = torch.bfloat16  # the tokens between the blocks
 
     def __init__(self, config, weights, text):
         self.config, self.weights = config, weights
@@ -175,7 +187,7 @@ class DiT:
         x = latents.unflatten(3, (-1, PATCH)).unflatten(2, (-1, PATCH))
         x = x.permute(1, 2, 4, 3, 5, 0).reshape(math.prod(grid), -1).to(torch.bfloat16)
         x = F.linear(x, rest["vid_in.proj.weight"], rest["vid_in.proj.bias"])
-        text = self.text
+        x, text = _in_place(x, self.VIDEO), self.text.to(self.TEXT)
         with self.weights.on_gpu() as blocks:
             for index, weights in enumerate(blocks):
                 text = self._block(index, weights, x, text)
@@ -186,6 +198,7 @@ class DiT:
             for part in x.split(_BATCH_TOKENS):
                 y = rms_norm(part.float(), rest["vid_out_norm.weight"])
                 part.copy_(y.mul_(scale).add_(shift))
+        x = _in_place(x, torch.bfloat16)
         x = F.linear(x, rest["vid_out.proj.weight"], rest["vid_out.proj.bias"])
         x = x.view(*grid, PATCH, PATCH, -1).permute(5, 0, 1, 3, 2, 4)
         return x.flatten(4, 5).flatten(2, 3)

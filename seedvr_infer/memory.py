@@ -87,26 +87,31 @@ def available_memory():
 
 
 # Measured (with what PyTorch's allocator keeps): the decoder per million pixels of a tile,
-# and the transformer, whose other part grows with the window's tokens.
-_DECODER, _INT8_DECODER = 14.5, 9.4
-_TRANSFORMER = {"3b": (3.2, 5.2), "7b": (3.8, 6.3)}  # GiB, GiB per million tokens
-_INT8_TRANSFORMER = {"3b": (1.7, 6.0), "7b": (2.3, 6.3)}
+# beside which the pictures are put together, and the transformer, whose other part grows
+# with the window's tokens.
+_DECODER = {"bf16": 14.5, "fp16": 14.5, "fp16-fast": 11.2, "int8": 5.9}
+_TRANSFORMER = {  # GiB, GiB per million tokens
+    "bf16": {"3b": (3.2, 7.2), "7b": (3.8, 8.3)},
+    "fp16": {"3b": (2.1, 7.4), "7b": (2.9, 8.2)},
+    "int8": {"3b": (1.7, 7.4), "7b": (2.0, 8.5)},
+}
 _BASE = 6 * GIB  # Python, PyTorch, CUDA and the frames on their way
 
 
-def gpu_bytes(model, tile_pixels, tokens, *, int8_vae=False, int8_linear=False):
-    """GPU memory of a run: the networks take turns, so that of the larger one."""
-    transformer = _INT8_TRANSFORMER if int8_linear else _TRANSFORMER
-    base, per_million = transformer[model.split("-")[0]]
-    decoder = 0.4 + (_INT8_DECODER if int8_vae else _DECODER) * tile_pixels / 1e6
-    return int(max(decoder, base + per_million * tokens / 1e6) * GIB)
+def gpu_bytes(model, tile_pixels, pixels, window, vae_dtype, dit_linear):
+    """GPU memory of a run with ``pixels`` in a frame of the output: the networks take turns,
+    so that of the larger one."""
+    base, per_million = _TRANSFORMER[dit_linear][model.split("-")[0]]
+    decoder = 0.65 + (_DECODER[vae_dtype] * tile_pixels + 0.055 * pixels) / 1e6
+    transformer = base + per_million * window * (pixels / 256) / 1e6
+    return int(max(decoder, transformer) * GIB)
 
 
-def check_memory(*, gpu, weights, frames, nvenc, encoder, device):
+def check_memory(*, gpu, weights, frames, latents, nvenc, encoder, device):
     """Stops a run that cannot get its CPU memory, before the models load, and warns about
     too little GPU memory. All in bytes: ``gpu``, the ``weights`` and the decoded ``frames``
-    in page-locked memory, NVENC's GPU memory, and the CPU memory a video encoder reserves
-    (it touches about 2/3 of it)."""
+    in page-locked memory, a round's ``latents``, NVENC's GPU memory, and the CPU memory a
+    video encoder reserves (it touches about 2/3 of it)."""
     free = free_gpu_memory(device)
     print_line(f"Memory: estimated GPU use {(gpu + nvenc) / GIB:.1f} GiB of {free / GIB:.1f} GiB "
                f"free; {(weights + frames) / GIB:.1f} GiB page-locked CPU memory")
@@ -120,11 +125,11 @@ def check_memory(*, gpu, weights, frames, nvenc, encoder, device):
                    f"and other programs leave {free / GIB:.1f} GiB free; it may be very slow or "
                    "stop until they are closed.", sys.stderr)
     ram, commit = available_memory()
-    needed = weights + frames + _BASE // 2 + nvenc + 2 * encoder // 3
+    needed = weights + frames + latents + _BASE // 2 + nvenc + 2 * encoder // 3
     if ram is not None and needed > ram:
         raise MemoryError(f"This run needs {needed / GIB:.1f} GiB of RAM; {ram / GIB:.1f} GiB is "
                           "available. Close other programs or lower --windows.")
-    needed = weights + frames + _BASE + encoder + gpu + 2 * nvenc
+    needed = weights + frames + latents + _BASE + encoder + gpu + 2 * nvenc
     if commit is not None and needed > commit:
         video = f", {encoder / GIB:.0f} GiB for the video encoder" if encoder else ""
         raise MemoryError(

@@ -86,21 +86,25 @@ def test_vae():
     print("decoder", psnr(torch.stack(result, 2), frames))
     assert psnr(torch.stack(result, 2), frames) > 80
 
-    from seedvr_infer.models.vae_int8 import Int8VAE
+    from seedvr_infer.models.vae_fused import FusedVAE
 
-    vae = Int8VAE(load_vae(CKPTS / VAE_FILE, CUDA, torch.float16))
+    half = load_vae(CKPTS / VAE_FILE, CUDA, torch.float16)
 
     def ready(x):
         return x.half().contiguous(memory_format=torch.channels_last)
 
-    memory = {}
-    latents = [vae.encoder(ready(frame), memory) for frame in video.unbind(2)]
-    moments = torch.stack([x for x in latents if x is not None], 2)
-    memory = {}
-    result = [y for z in expected.mean.unbind(2) for y in vae.decoder(ready(z), memory)]
-    print("INT8", psnr(moments[:, :16], expected.mean), psnr(torch.stack(result, 2), frames))
-    assert psnr(moments[:, :16], expected.mean) > 50
-    assert psnr(torch.stack(result, 2), frames) > 46
+    def errors(vae):
+        memory = {}
+        latents = [vae.encoder(ready(frame), memory) for frame in video.unbind(2)]
+        moments = torch.stack([x for x in latents if x is not None], 2)
+        memory = {}
+        result = [y for z in expected.mean.unbind(2) for y in vae.decoder(ready(z), memory)]
+        return psnr(moments[:, :16], expected.mean), psnr(torch.stack(result, 2), frames)
+
+    usual, fused, int8 = errors(half), errors(FusedVAE(half, False)), errors(FusedVAE(half, True))
+    print("FP16", usual, "fused", fused, "INT8", int8)
+    assert all(a > b - 1 for a, b in zip(fused, usual))
+    assert int8[0] > 50 and int8[1] > 46
 
 
 def test_windows():
@@ -192,8 +196,8 @@ def test_dit(name):
     print(name, "here", error, "original", usual, "between", psnr(result, rounded))
     assert error > usual - 0.5
 
-    from seedvr_infer.models.dit_int8 import Int8DiT
+    from seedvr_infer.models.dit_fused import FusedDiT
 
-    error = psnr(here(Int8DiT, int8=True), exact)
-    print(name, "INT8", error)
-    assert error > 50
+    half, int8 = (psnr(here(FusedDiT, dtype=kind), exact) for kind in (torch.float16, torch.int8))
+    print(name, "FP16", half, "INT8", int8)
+    assert half > usual and int8 > 50

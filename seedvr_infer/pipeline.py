@@ -14,12 +14,15 @@ first stands for the first frame, every other one for four frames):
   differ by 0.6), so the decoder's rounds share a latent, and its four frames fade.
 
 A round is several windows: the longer, the fewer such joins. Only a round is in CPU
-memory: its input frames and its decoded tiles.
+memory: its input frames, its latents and its decoded tiles. The last tile's frames complete the
+pictures, which are given out one by one while that tile is being decoded: the video
+encoder then works beside the GPU.
 """
 
 from __future__ import annotations
 
 import math
+import operator
 import time
 from contextlib import contextmanager
 
@@ -32,9 +35,17 @@ from .tiles import tile_grid
 ENCODER_WARM_UP = 4  # latents the VAE takes in before the first one that counts
 DECODER_WARM_UP = 3
 PAD = 2 * SCALE  # the network's tokens are 16x16 pixels
-# Shares of the work, for the progress within a round: per latent of a tile, measured with the
-# 7B model (INT8 or not; the 3B model's transformer takes 0.13).
-_ENCODE, _TRANSFORM, _DECODE = 0.24, 0.18, 0.58
+# What the networks cost, for the progress within a round: ms for a frame at 1080p on an RTX
+# 4070 Ti Super, by precision. The transformer's: for each frame of each window.
+_VAE_COSTS = {"bf16": (370, 905), "fp16": (370, 905), "fp16-fast": (180, 370), "int8": (97, 194)}
+_TRANSFORMER_COSTS = {"bf16": {"3b": 184, "7b": 276}, "fp16": {"3b": 122, "7b": 184},
+                      "int8": {"3b": 63, "7b": 88}}
+
+
+def costs(vae_dtype, dit_linear, model):
+    """(encoder, transformer, decoder), relative to each other."""
+    encoder, decoder = _VAE_COSTS[vae_dtype]
+    return encoder, _TRANSFORMER_COSTS[dit_linear][model.split("-")[0]], decoder
 
 
 def layout(height, width, *, window, overlap, windows, tile, tile_overlap, total=None):
@@ -56,12 +67,26 @@ def frames_of(latent):
     return range(frames_before(latent), frames_before(latent + 1))
 
 
+def _source(size, large, start, stop):
+    """Which of ``size`` pixels to enlarge for the pixels ``start`` to ``stop`` of ``large``:
+    (the first, the one after the last, how many they become, which of those is ``start``).
+    A part gives the same bits as all of them where the positions have no rounding errors: at
+    a ratio over a power of two, like 1/4 or 3/4. At others it is all of them."""
+    unit = math.gcd(size, large)
+    before, after = size // unit, large // unit
+    if after & (after - 1) or before > after:
+        return 0, size, large, start
+    margin = -(-3 // before)  # a new pixel is made from 2 on each side
+    first, last = max(0, start // after - margin), min(unit, -(-stop // after) + margin)
+    return first * before, last * before, (last - first) * after, start - first * after
+
+
 class Pipeline:
     """``run(frames)`` takes uint8 RGB frames [h, w, 3] and yields (index, restored frame,
     enlarged input frame), both FP32 [1, 3, H, W] in 0..1 on the GPU."""
 
     def __init__(self, vae, dit, height, width, *, window, overlap, windows, tile,
-                 tile_overlap, seed, device, on_progress=None):
+                 tile_overlap, seed, device, costs=(1, 1, 1), on_progress=None):
         self.vae, self.dit, self.device = vae, dit, torch.device(device)
         self.height, self.width = height, width
         self.padded = [side + (-side) % PAD for side in (height, width)]
@@ -69,14 +94,14 @@ class Pipeline:
         self.window, self.overlap, self.windows, self.seed = window, overlap, windows, seed
         self.tiles = layout(height, width, window=window, overlap=overlap, windows=windows,
                             tile=tile, tile_overlap=tile_overlap)[0]
-        self.dtype = vae.dtype
+        self.dtype, self.costs = vae.dtype, costs
         self.on_progress = on_progress or (lambda frames: None)
         self.input = {}  # frame index -> input frame, CPU
-        self.lq = {}  # latent index -> the input's latent [16, h, w]
-        self.output = {}  # latent index -> the restored latent
+        self.lq = {}  # latent index -> the input's latent [16, h, w], CPU
+        self.output = {}  # latent index -> the restored latent, CPU
         self.received = 0  # frames, with the repeated ones at the end
         self.frames = None  # of the input, once it has ended
-        self.host = []  # a round's decoded frames, tile after tile, in page-locked memory
+        self.host = []  # a round's frames of all tiles but the last, in page-locked memory
         self.finished = 0  # frames given out by the rounds before this one
         self.seconds = {"encode": 0.0, "transform": 0.0, "decode": 0.0}
 
@@ -101,10 +126,28 @@ class Pipeline:
                 self.received += 1
         return min(latents, 1 + (self.received - 1) // FRAMES)
 
-    def _enlarged(self, index):
-        frame = self.input[index].to(self.device).permute(2, 0, 1)[None].float() / 255
-        frame = F.interpolate(frame, (self.height, self.width), mode="bicubic", antialias=True)
-        return frame.clamp_(0, 1)
+    def _enlarged(self, index, tile=None):
+        """An input frame at the output's size [1, 3, H, W] in 0..1, or a tile's part of it."""
+        frame, size = self.input[index], (self.height, self.width)
+        if tile is not None:
+            rows, columns = (range(large)[SCALE * at : SCALE * (at + length)] for large, at, length
+                             in zip(size, (tile.y, tile.x), (tile.height, tile.width)))
+            y, y_end, height, top = _source(len(frame), size[0], rows.start, rows.stop)
+            x, x_end, width, left = _source(frame.shape[1], size[1], columns.start, columns.stop)
+            frame, size = frame[y:y_end, x:x_end], (height, width)
+        frame = frame.to(self.device).permute(2, 0, 1)[None].float() / 255
+        frame = F.interpolate(frame, size, mode="bicubic", antialias=True).clamp_(0, 1)
+        if tile is not None:
+            frame = frame[..., top : top + len(rows), left : left + len(columns)]
+        return frame
+
+    def _tile_input(self, index, tile):
+        """What the encoder sees of an input frame: in -1..1, with the padding."""
+        frame = self._enlarged(index, tile) * 2 - 1
+        bottom, right = (SCALE * length - have for length, have
+                         in zip((tile.height, tile.width), frame.shape[-2:]))
+        frame = F.pad(frame, (0, right, 0, bottom), mode="replicate").to(self.dtype)
+        return frame.contiguous(memory_format=torch.channels_last)
 
     def _noise(self, latent, use):
         """The same noise for the same latent, whatever the clips are."""
@@ -119,53 +162,57 @@ class Pipeline:
         first = max(0, start - ENCODER_WARM_UP)
         moments = torch.zeros(stop - start, 2 * LATENT_CHANNELS, *self.latent_size,
                               device=self.device)
-        bottom, right = (a - b for a, b in zip(self.padded, (self.height, self.width)))
         for tile in self.tiles:
             memory = {}
             for latent in range(first, stop):
                 # The encoder takes the first frame it sees as a latent of its own.
                 frames = frames_of(latent) if latent > first or not first else (FRAMES * latent,)
                 for index in frames:
-                    frame = F.pad(self._enlarged(index) * 2 - 1, (0, right, 0, bottom),
-                                  mode="replicate")
-                    frame = tile.cut(frame, SCALE).to(self.dtype)
-                    result = self.vae.encoder(frame.contiguous(
-                        memory_format=torch.channels_last), memory)
+                    result = self.vae.encoder(self._tile_input(index, tile), memory)
                 if latent >= start:
                     tile.paste(moments[latent - start], result[0].float())
-                    self._advance(_ENCODE)
+                    self._advance(self.costs[0])
         for index, moment in enumerate(moments, start):
             mean, log_variance = moment.chunk(2)
             deviation = torch.exp(0.5 * log_variance.clamp(-30, 20))
             sample = mean + deviation * self._noise(index, 1)
-            self.lq[index] = sample * SCALING_FACTOR
+            self.lq[index] = (sample * SCALING_FACTOR).cpu()
 
     def _transform(self, start, stop):
         """The restored latents of a window [T, 16, h, w]."""
-        lq = torch.stack([self.lq[i] for i in range(start, stop)], 1)
+        lq = torch.stack([self.lq[i].to(self.device) for i in range(start, stop)], 1)
         noise = torch.stack([self._noise(i, 0) for i in range(start, stop)], 1)
         velocity = self.dit(torch.cat((noise, lq, torch.ones_like(lq[:1]))))
         # One Euler step from pure noise: x = noise - velocity.
         return (noise - velocity.float()).transpose(0, 1)
 
     def _decode(self, start, stop):
-        """The tiles' frames of latents ``start`` to ``stop``, into ``host``."""
-        first = max(0, start - DECODER_WARM_UP)
-        frames = frames_before(stop) - frames_before(start)
-        self._page_lock(len(self.tiles) * frames)
+        """Yields (index, frame [1, 3, H, W] in 0..1) for the latents ``start`` to ``stop``."""
+        first, base = max(0, start - DECODER_WARM_UP), frames_before(start)
+        frames = frames_before(stop) - base
+        self._page_lock((len(self.tiles) - 1) * frames)
         for number, tile in enumerate(self.tiles):
-            memory, count = {}, number * frames
+            memory, last = {}, number == len(self.tiles) - 1
             for latent in range(first, stop):
-                z = tile.cut(self.output[latent] / SCALING_FACTOR)[None].to(self.dtype)
-                z = z.contiguous(memory_format=torch.channels_last)
+                z = tile.cut(self.output[latent]).to(self.device)[None] / SCALING_FACTOR
+                z = z.to(self.dtype).contiguous(memory_format=torch.channels_last)
+                parts = []
                 for frame in self.vae.decoder(z, memory):
-                    if latent >= start:
-                        self.host[count].copy_(frame[0], non_blocking=True)
-                        count += 1
-                if latent >= start:
-                    torch.cuda.synchronize(self.device)  # also keeps a cancel quick
-                    self._advance(_DECODE)
-            assert count == (number + 1) * frames
+                    if latent < start:
+                        continue
+                    index = frames_before(latent) + len(parts)
+                    if not last:
+                        host = self.host[number * frames + index - base]
+                        frame = host.copy_(frame[0], non_blocking=True)
+                    parts.append(frame)
+                if latent < start:
+                    continue
+                assert len(parts) == len(frames_of(latent))
+                torch.cuda.synchronize(self.device)  # also keeps a cancel quick
+                self._advance(self.costs[2])
+                if last:
+                    for index, part in zip(frames_of(latent), parts):
+                        yield index, self._picture(self.host[index - base :: frames], part[0])
 
     def _page_lock(self, count):
         """Room for ``count`` frames in ``host``, in pieces of up to 1 GiB: PyTorch rounds each
@@ -176,15 +223,14 @@ class Pipeline:
             self.host += torch.empty(min(piece, count - len(self.host)), *shape,
                                      dtype=self.dtype, pin_memory=True).unbind(0)
 
-    def _pictures(self, start, stop):
-        """Yields (index, frame [1, 3, H, W] in 0..1) from the tiles in ``host``."""
-        frames = range(frames_before(start), frames_before(stop))
-        for position, index in enumerate(frames):
-            # Not empty(): the tiles fade in over what is there, and NaN * 0 is NaN.
-            picture = torch.zeros(3, *self.padded, device=self.device)
-            for tile, host in zip(self.tiles, self.host[position :: len(frames)]):
-                tile.paste(picture, host.to(self.device), SCALE)
-            yield index, picture[None, :, : self.height, : self.width].add_(1).div_(2)
+    def _picture(self, host, last):
+        """A frame [1, 3, H, W] in 0..1 from its tiles: those in ``host`` and the last one."""
+        # Not empty(): the tiles fade in over what is there, and NaN * 0 is NaN.
+        picture = torch.zeros(3, *self.padded, device=self.device)
+        for tile, part in zip(self.tiles[:-1], host):
+            tile.paste(picture, part.to(self.device, non_blocking=True), SCALE)
+        self.tiles[-1].paste(picture, last, SCALE)
+        return picture[None, :, : self.height, : self.width].add_(1).div_(2)
 
     # --- The video ---
 
@@ -217,8 +263,8 @@ class Pipeline:
             self.round_frames = (self.frames if last else frames_before(given))
             self.round_frames -= frames_before(decoded)
             sizes = [min(self.window, stop - first) for first in starts]
-            self.work = len(self.tiles) * (
-                _ENCODE * (stop - encoded) + _TRANSFORM * sum(sizes) + _DECODE * (ready - decoded))
+            latents = (stop - encoded, sum(sizes), ready - decoded)
+            self.work = len(self.tiles) * sum(map(operator.mul, self.costs, latents))
             self.work_done = 0.0
 
             with self._timed("encode"):
@@ -231,24 +277,23 @@ class Pipeline:
                             continue
                         if index in self.output:  # the window before this one had it too
                             weight = (index - settled + 1) / (self.overlap + 1)
-                            latent = torch.lerp(self.output[index], latent, weight)
-                        self.output[index] = latent.clone()
+                            latent = torch.lerp(self.output[index].to(self.device), latent, weight)
+                        self.output[index] = latent.cpu()
                     settled = first + step
-                    self._advance(_TRANSFORM * len(self.tiles) * size)
+                    self._advance(self.costs[1] * len(self.tiles) * size)
             settled = ready
-            with self._timed("decode"):
-                self._decode(decoded, ready)
-            for index, frame in self._pictures(decoded, ready):
-                if self.frames is not None and index >= self.frames:
-                    break  # the repeated frames at the end
-                if index in tail:
-                    weight = (index - frames_before(decoded) + 1) / (len(tail) + 1)
-                    frame = torch.lerp(tail[index].to(self.device).float(), frame, weight)
-                if index >= frames_before(given):
-                    tail = {i: x for i, x in tail.items() if i >= frames_before(given)}
-                    tail[index] = frame.half().cpu()
-                else:
-                    yield index, frame, self._enlarged(index)
+            with self._timed("decode"):  # and the caller's part
+                for index, frame in self._decode(decoded, ready):
+                    if self.frames is not None and index >= self.frames:
+                        continue  # the repeated frames at the end
+                    if index in tail:
+                        weight = (index - frames_before(decoded) + 1) / (len(tail) + 1)
+                        frame = torch.lerp(tail[index].to(self.device).float(), frame, weight)
+                    if index >= frames_before(given):
+                        tail = {i: x for i, x in tail.items() if i >= frames_before(given)}
+                        tail[index] = frame.half().cpu()
+                    else:
+                        yield index, frame, self._enlarged(index)
             self.finished += self.round_frames
             if last:
                 return

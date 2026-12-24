@@ -10,7 +10,7 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from seedvr_infer.models.vae import SCALING_FACTOR
+from seedvr_infer.models.vae import SCALE, SCALING_FACTOR
 from seedvr_infer.pipeline import Pipeline, layout
 from seedvr_infer.tiles import tile_grid
 
@@ -79,6 +79,22 @@ def test_new_memory_may_hold_anything(monkeypatch):
     frames = [np.full((18, 30, 3), 9, np.uint8)] * 30
     for _, frame, _ in pipeline.run(frames):
         assert (frame * 255 - 9).abs().max() < 0.07
+
+
+@pytest.mark.parametrize("small, large", [
+    ((270, 480), (1080, 1920)), ((1080, 1920), (2160, 3840)), ((810, 1440), (1080, 1920)),
+    ((480, 720), (1080, 1440)), ((480, 854), (1080, 1922)), ((1080, 1920), (1080, 1920)),
+    ((2160, 3840), (1080, 1920))])
+@torch.inference_mode()
+def test_a_tile_of_the_input_is_the_same_bit_for_bit(small, large):
+    pipeline = Pipeline(FakeVAE(), fake_dit, *large, window=5, overlap=2, windows=1, tile=112**2,
+                        tile_overlap=8, seed=0, device="cuda")
+    pipeline.input[0] = torch.randint(0, 256, (*small, 3), dtype=torch.uint8)
+    bottom, right = (a - b for a, b in zip(pipeline.padded, large))
+    whole = torch.nn.functional.pad(pipeline._enlarged(0) * 2 - 1, (0, right, 0, bottom),
+                                    mode="replicate")
+    for tile in pipeline.tiles:
+        assert torch.equal(pipeline._tile_input(0, tile), tile.cut(whole, SCALE))
 
 
 def test_noise_belongs_to_the_latent():

@@ -85,15 +85,17 @@ def load_vae(path, device, dtype):
 
 class BlockWeights:
     """``rest``: the DiT's tensors outside its blocks, on the GPU. ``on_gpu()``: the blocks'
-    tensors by name, block after block. Matrices are BF16, the small tensors FP32. With
-    ``int8`` the matrices of the blocks are INT8, with FP32 scales "<layer>.scale"."""
+    tensors by name, block after block. Matrices are BF16, the small tensors FP32. With a
+    ``dtype`` of FP16 or INT8 the matrices of the blocks are those of kernels/linear.py, with
+    FP32 scales "<layer>.scale"."""
 
     _CHUNK = GIB  # PyTorch rounds page-locked allocations up to a power of two
 
-    def __init__(self, path, blocks, device, int8=False):
-        self.device, self.count = torch.device(device), blocks
-        if int8:
-            from .kernels.int8_linear import quantize_weight
+    def __init__(self, path, blocks, device, dtype=torch.bfloat16):
+        self.device, self.count, self.dtype = torch.device(device), blocks, dtype
+        scaled = dtype != torch.bfloat16
+        if scaled:
+            from .kernels.linear import quantize_weight
         checkpoint = Checkpoint(path)
         names = [n for n in checkpoint.tensors if not n.endswith("rope.freqs")]
         if f"blocks.{blocks - 1}.ada.{'all' if blocks == 32 else 'vid'}.attn_gate" not in names:
@@ -105,14 +107,14 @@ class BlockWeights:
                 index, key = name.split(".", 2)[1:]
                 index, shape = int(index), checkpoint.tensors[name]["shape"]
                 entries = [(key, torch.float32, shape)]
-                if int8 and len(shape) == 2:
-                    entries = [(key, torch.int8, shape),
+                if scaled and len(shape) == 2:
+                    entries = [(key, dtype, shape),
                                (key.removesuffix("weight") + "scale", torch.float32, shape[:1])]
-                elif ".proj_" in name and not int8:
-                    entries = [(key, torch.bfloat16, shape)]
-                for key, dtype, shape in entries:
-                    self.layouts[index].append((key, sizes[index], dtype, shape))
-                    size = math.prod(shape) * dtype.itemsize
+                elif ".proj_" in name and not scaled:
+                    entries = [(key, dtype, shape)]
+                for key, kind, shape in entries:
+                    self.layouts[index].append((key, sizes[index], kind, shape))
+                    size = math.prod(shape) * kind.itemsize
                     sizes[index] += -(-size // _ALIGN) * _ALIGN
         self.host = self._allocate(sizes)
         self.slot_size = max(sizes)
@@ -124,11 +126,12 @@ class BlockWeights:
             if name.startswith("blocks."):
                 index, key = name.split(".", 2)[1:]
                 index, tensors = int(index), {key: tensor}
-                if int8 and tensor.ndim == 2:
-                    values, scales = quantize_weight(tensor)
+                if scaled and tensor.ndim == 2:
+                    values, scales = quantize_weight(tensor, dtype)
                     tensors = {key: values, key.removesuffix("weight") + "scale": scales}
                 for key, tensor in tensors.items():
-                    self._view(self.host[index], *places[index][key]).copy_(tensor)
+                    target = self._view(self.host[index], *places[index][key])
+                    target.copy_(tensor.to(target.dtype))  # (copy_ would convert on the CPU)
             else:
                 matrix = ".proj" in name or name.startswith("txt_in")
                 self.rest[name] = tensor.to(torch.bfloat16 if matrix else torch.float32)
