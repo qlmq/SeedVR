@@ -32,8 +32,9 @@ from .tiles import tile_grid
 ENCODER_WARM_UP = 4  # latents the VAE takes in before the first one that counts
 DECODER_WARM_UP = 3
 PAD = 2 * SCALE  # the network's tokens are 16x16 pixels
-# Rough shares of the work, for the progress within a round: per latent of a tile.
-_ENCODE, _TRANSFORM, _DECODE = 0.26, 0.13, 0.61
+# Shares of the work, for the progress within a round: per latent of a tile, measured with the
+# 7B model (INT8 or not; the 3B model's transformer takes 0.13).
+_ENCODE, _TRANSFORM, _DECODE = 0.24, 0.18, 0.58
 
 
 def layout(height, width, *, window, overlap, windows, tile, tile_overlap, total=None):
