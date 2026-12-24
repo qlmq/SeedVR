@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="assets/seedvr_logo.png" alt="SeedVR" width="400"/>
+  <img src="../assets/seedvr_logo.png" alt="SeedVR" width="400"/>
 </div>
 
 # SeedVR: Seeding Infinity in Diffusion Transformer Towards Generic Video Restoration
@@ -97,7 +97,7 @@
 >
 > Recent advances in diffusion-based video restoration (VR) demonstrate significant improvement in visual quality, yet yield a prohibitive computational cost during inference. While several distillation-based approaches have exhibited the potential of one-step image restoration, extending existing approaches to VR remains challenging and underexplored, due to the limited generation ability and poor temporal consistency, particularly when dealing with high-resolution video in real-world settings. In this work, we propose a one-step diffusion-based VR model, termed as SeedVR2, which performs adversarial VR training against real data. To handle the challenging high-resolution VR within a single step, we introduce several enhancements to both model architecture and training procedures. Specifically, an adaptive window attention mechanism is proposed, where the window size is dynamically adjusted to fit the output resolutions, avoiding window inconsistency observed under high-resolution VR using window attention with a predefined window size. To stabilize and improve the adversarial post-training towards VR, we further verify the effectiveness of a series of losses, including a proposed feature matching loss without significantly sacrificing training efficiency. Extensive experiments show that SeedVR2 can achieve comparable or even better performance compared with existing VR approaches in a single step.
 
-<p align="center"><img src="assets/teaser.png" width="100%"></p>
+<p align="center"><img src="../assets/teaser.png" width="100%"></p>
 
 
 ## 📢 News

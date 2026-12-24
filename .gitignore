@@ -24,3 +24,7 @@ __pycache__
 /test_videos
 /results
 /ckpts
+.venv/
+.pytest_cache/
+.ruff_cache/
+.claude/

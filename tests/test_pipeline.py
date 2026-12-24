@@ -1,0 +1,97 @@
+"""The video's way through the pipeline, with stand-ins for the networks. Needs a GPU, for
+a moment (page-locked memory, CUDA streams)."""
+
+import sys
+from pathlib import Path
+
+import numpy as np
+import pytest
+import torch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from seedvr_infer.models.vae import SCALING_FACTOR
+from seedvr_infer.pipeline import Pipeline, layout
+from seedvr_infer.tiles import tile_grid
+
+
+class FakeVAE(torch.nn.Module):
+    """A latent is the mean of its frames; decoded, each of its frames shows that."""
+
+    def __init__(self):
+        super().__init__()
+        self.weight = torch.nn.Parameter(torch.zeros(1, device="cuda"))
+
+    def encoder(self, frame, memory):
+        seen = memory.setdefault("frames", [])
+        seen.append(frame[:, :1, ::8, ::8])
+        if (len(seen) - 1) % 4:
+            return None
+        mean = torch.stack(seen[-4:]).mean(0).expand(-1, 16, -1, -1)
+        return torch.cat((mean, torch.full_like(mean, -100)), 1)
+
+    def decoder(self, latent, memory):
+        for _ in range(4 if memory else 1):
+            memory["started"] = True
+            yield latent[:, :3].repeat_interleave(8, 2).repeat_interleave(8, 3)
+
+
+def fake_dit(x):
+    return x[:16] - x[16:32]  # noise - velocity is the input's latent
+
+
+@pytest.mark.parametrize(
+    "window, overlap, windows", [(21, 3, 3), (5, 2, 1), (4, 0, 2), (6, 3, 2), (1, 0, 1)])
+@torch.inference_mode()
+def test_every_frame_comes_out_in_its_place(window, overlap, windows):
+    for total in (1, 2, 5, 6, 17, 18, 21, 22, 37, 73, 77, 78, 82, 100, 230):
+        frames = [np.full((18, 30, 3), index, np.uint8) for index in range(total)]
+        reports = []
+        pipeline = Pipeline(
+            FakeVAE(), fake_dit, 36, 60, window=window, overlap=overlap, windows=windows,
+            tile=40, tile_overlap=1, seed=0, device="cuda", on_progress=reports.append)
+        assert len(pipeline.tiles) > 1
+        source = min(total, 256)
+        padded = [min(i, source - 1) for i in range(source + 3)]
+        count = 0
+        for index, frame, reference in pipeline.run(frames):
+            assert index == count and frame.shape == reference.shape == (1, 3, 36, 60)
+            group = [0] if index == 0 else [padded[(index - 1) // 4 * 4 + k] for k in range(1, 5)]
+            # (0.06: the frames that wait for the next round are kept in FP16.)
+            assert (frame * 255 - np.mean(group)).abs().max() < 0.07, (total, index)
+            assert (reference * 255 - index).abs().max() < 0.01
+            count += 1
+        assert count == total == pipeline.finished
+        assert max(len(pipeline.input), 4 * len(pipeline.output)) <= 4 * (windows * window + 5) + 1
+        assert all(0 <= x for x in reports)
+
+
+def test_noise_belongs_to_the_latent():
+    pipeline = Pipeline(FakeVAE(), fake_dit, 32, 32, window=5, overlap=2, windows=1, tile=400,
+                        tile_overlap=4, seed=5, device="cuda")
+    assert torch.equal(pipeline._noise(3, 0), pipeline._noise(3, 0))
+    assert not torch.equal(pipeline._noise(3, 0), pipeline._noise(4, 0))
+    assert not torch.equal(pipeline._noise(3, 0), pipeline._noise(3, 1))
+
+
+def test_tiles_cover_the_picture():
+    for height, width in ((136, 240), (270, 480), (68, 120), (240, 136), (8, 8), (12, 300)):
+        for largest, overlap in ((112**2, 8), (64**2, 8), (64**2, 16)):
+            tiles = tile_grid(height, width, largest, overlap)
+            assert len({(t.height, t.width) for t in tiles}) == 1
+            assert tiles[0].height * tiles[0].width <= largest
+            total = torch.zeros(height, width)
+            for tile in tiles:
+                assert not tile.y % 2 and not tile.x % 2
+                assert not tile.y or tile.top >= overlap
+                assert not tile.x or tile.left >= overlap
+                assert tile.y + tile.height <= height and tile.x + tile.width <= width
+                tile.paste(total, torch.ones(tile.height, tile.width))
+            assert (total - 1).abs().max() < 1e-6
+
+
+def test_layout_frames():
+    shape = dict(window=21, overlap=3, windows=3, tile=112**2, tile_overlap=8)
+    assert layout(1080, 1920, **shape)[1] == 225
+    assert layout(1080, 1920, **shape, total=33)[1] == 37
+    assert SCALING_FACTOR == 0.9152
